@@ -1,0 +1,46 @@
+{
+  "name": "ada-title-ii-pdf-audit-cli",
+  "version": "1.0.0",
+  "description": "Zero-dependency CLI to discover every PDF on a municipal, county, K-12, or higher-ed website and run deterministic ADA Title II / ISO 14289-1 (PDF/UA) structural accessibility pre-checks.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Crisplo Studio",
+  "homepage": "https://github.com/ww1049282751/ada-title-ii-pdf-audit-cli#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ww1049282751/ada-title-ii-pdf-audit-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ww1049282751/ada-title-ii-pdf-audit-cli/issues"
+  },
+  "keywords": [
+    "ada-title-ii",
+    "accessibility",
+    "a11y",
+    "wcag",
+    "pdf-accessibility",
+    "pdf-ua",
+    "govtech",
+    "municipal",
+    "higher-ed",
+    "cli"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "ada-title-ii-pdf-audit-cli": "./bin/cli.js",
+    "ada-pdf-audit": "./bin/cli.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "LICENSE",
+    "README.md",
+    "SECURITY.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "start": "node bin/cli.js"
+  }
+}
