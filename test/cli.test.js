@@ -9,7 +9,12 @@ import { execFileSync } from 'node:child_process';
 import { inspectPdfBuffer } from '../src/pdf-inspector.js';
 import { assertSafeUrl, isPrivateIp, scanTarget } from '../src/crawler.js';
 import { formatCsv, formatMarkdown, sanitizeCsvCell } from '../src/reporter.js';
-import { buildTestPdf } from './fixtures.js';
+import {
+  appendIncrementalUpdate,
+  buildTestPdf,
+  buildXrefStreamObjStmPdf,
+  encodeUtf16BeHex
+} from './fixtures.js';
 
 const CLI_PATH = path.resolve(import.meta.dirname, '..', 'bin', 'cli.js');
 
@@ -102,6 +107,263 @@ test('inspectPdfBuffer handles literal strings containing ">> stream" without mi
   assert.equal(res.status, 'PASS_BASIC_SIGNALS');
   assert.equal(res.signals.hasTextLayer, true);
   assert.equal(res.signals.hasStructTreeRoot, true);
+});
+
+test('inspectPdfBuffer does not treat bookmark /Outlines /Title as a document title', () => {
+  const withIndirectBookmarks = buildTestPdf({
+    lang: 'en-US',
+    tagged: true,
+    marked: true,
+    bookmarks: ['Cover Page', 'Section 1: Budget Summary', 'Appendix A'],
+    pages: ['Municipal Annual Budget Report']
+  });
+
+  const res = inspectPdfBuffer(withIndirectBookmarks, { name: 'bookmarks-no-doc-title.pdf' });
+  assert.equal(res.ok, true);
+  assert.equal(res.status, 'UNSTRUCTURED_DIGITAL');
+  assert.equal(res.signals.hasTitle, false);
+  assert.equal(res.signals.title, null);
+  assert.equal(res.signals.hasStructTreeRoot, true);
+  assert.equal(res.signals.isMarkedTrue, true);
+  assert.equal(res.signals.lang, 'en-US');
+  assert.ok(res.issues.some((issue) => /Missing document \/Title metadata/.test(issue)));
+
+  const withInlineBookmarks = buildTestPdf({
+    lang: 'en-US',
+    tagged: true,
+    marked: true,
+    inlineBookmarkTitle: 'Inline Bookmark Heading',
+    pages: ['City Ordinance 2026-14']
+  });
+
+  const inlineRes = inspectPdfBuffer(withInlineBookmarks, { name: 'inline-bookmarks-no-doc-title.pdf' });
+  assert.equal(inlineRes.status, 'UNSTRUCTURED_DIGITAL');
+  assert.equal(inlineRes.signals.hasTitle, false);
+  assert.equal(inlineRes.signals.title, null);
+});
+
+test('inspectPdfBuffer ignores /Lang, /StructTreeRoot, /MarkInfo, /Title, and XMP outside Document Catalog/Info', () => {
+  const decoyXmp = `<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <rdf:Description>
+      <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Embedded Image Title</rdf:li></rdf:Alt></dc:title>
+      <dc:language><rdf:Bag><rdf:li>fr-FR</rdf:li></rdf:Bag></dc:language>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>`;
+
+  const buf = buildTestPdf({
+    bookmarks: ['Bookmark Title Only'],
+    unlinkedXmp: decoyXmp,
+    decoyObjects: [
+      '<< /Type /Annot /Subtype /Text /Title (Annotation Title) /Lang (en-US) /StructTreeRoot << /K [] >> /MarkInfo << /Marked true >> /DisplayDocTitle true >>',
+      '<< /CustomDict true /Marked true /Lang (es-ES) /ViewerPreferences << /DisplayDocTitle true >> >>'
+    ],
+    pages: ['Untagged Policy Document With Decoy Objects']
+  });
+
+  const res = inspectPdfBuffer(buf, { name: 'decoy-non-catalog-signals.pdf' });
+  assert.equal(res.ok, true);
+  assert.equal(res.status, 'UNSTRUCTURED_DIGITAL');
+  assert.equal(res.signals.hasTextLayer, true);
+  assert.equal(res.signals.hasTitle, false);
+  assert.equal(res.signals.title, null);
+  assert.equal(res.signals.hasLang, false);
+  assert.equal(res.signals.lang, null);
+  assert.equal(res.signals.hasStructTreeRoot, false);
+  assert.equal(res.signals.hasMarkInfo, false);
+  assert.equal(res.signals.isMarkedTrue, false);
+  assert.equal(res.signals.displayDocTitle, false);
+});
+
+test('inspectPdfBuffer reads indirect /MarkInfo, UTF-16BE/indirect Info /Title, and Catalog-linked XMP metadata', () => {
+  // 1. Indirect /MarkInfo N 0 R (true) + UTF-16BE hex /Title in Info dict
+  const utf16Buf = buildTestPdf({
+    titleHex: encodeUtf16BeHex('2026 ADA Plan — Ward 3'),
+    lang: 'en-US',
+    tagged: true,
+    marked: true,
+    indirectMarkInfo: true,
+    pages: ['Accessible Municipal ADA Transition Plan']
+  });
+  const utf16Res = inspectPdfBuffer(utf16Buf, { name: 'utf16-indirect-markinfo.pdf' });
+  assert.equal(utf16Res.status, 'PASS_BASIC_SIGNALS');
+  assert.equal(utf16Res.signals.title, '2026 ADA Plan — Ward 3');
+  assert.equal(utf16Res.signals.hasMarkInfo, true);
+  assert.equal(utf16Res.signals.isMarkedTrue, true);
+
+  // 2. Indirect /MarkInfo N 0 R pointing to /Marked false must fail marked check
+  const markedFalseBuf = buildTestPdf({
+    title: 'Draft (2026) Agenda',
+    indirectTitle: true,
+    lang: 'en-US',
+    tagged: true,
+    markedFalse: true,
+    indirectMarkInfo: true,
+    pages: ['Draft Agenda Content']
+  });
+  const markedFalseRes = inspectPdfBuffer(markedFalseBuf, { name: 'marked-false.pdf' });
+  assert.equal(markedFalseRes.status, 'UNSTRUCTURED_DIGITAL');
+  assert.equal(markedFalseRes.signals.title, 'Draft (2026) Agenda');
+  assert.equal(markedFalseRes.signals.hasMarkInfo, true);
+  assert.equal(markedFalseRes.signals.isMarkedTrue, false);
+
+  // 3. Compressed Catalog /Metadata XMP provides <dc:title> and <dc:language> when Info/Catalog omit them
+  const xmpXml = `<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/">
+    <rdf:Description pdfuaid:part="1">
+      <dc:title>
+        <rdf:Alt>
+          <rdf:li xml:lang="x-default">Budget &amp; Finance 2026</rdf:li>
+        </rdf:Alt>
+      </dc:title>
+      <dc:language>
+        <rdf:Bag>
+          <rdf:li>en-US</rdf:li>
+        </rdf:Bag>
+      </dc:language>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>`;
+
+  const xmpBuf = buildTestPdf({
+    tagged: true,
+    marked: true,
+    indirectMarkInfo: true,
+    bookmarks: ['Ignored Bookmark Title'],
+    xmp: xmpXml,
+    compressXmp: true,
+    pages: ['Accessible Finance Report Text']
+  });
+  const xmpRes = inspectPdfBuffer(xmpBuf, { name: 'catalog-xmp.pdf' });
+  assert.equal(xmpRes.status, 'PASS_BASIC_SIGNALS');
+  assert.equal(xmpRes.signals.title, 'Budget & Finance 2026');
+  assert.equal(xmpRes.signals.lang, 'en-US');
+  assert.equal(xmpRes.signals.hasPdfUaIdentifier, true);
+
+  // 4. XMP with only xml:lang="x-default" must NOT pass language check
+  const xDefaultOnlyXmp = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:dc="http://purl.org/dc/elements/1.1/"><rdf:Description><dc:title><rdf:Alt><rdf:li xml:lang="x-default">XMP Only Title</rdf:li></rdf:Alt></dc:title></rdf:Description></rdf:RDF></x:xmpmeta>`;
+  const xDefaultBuf = buildTestPdf({
+    tagged: true,
+    marked: true,
+    xmp: xDefaultOnlyXmp,
+    pages: ['Document without real language code']
+  });
+  const xDefaultRes = inspectPdfBuffer(xDefaultBuf, { name: 'xmp-x-default-only.pdf' });
+  assert.equal(xDefaultRes.signals.title, 'XMP Only Title');
+  assert.equal(xDefaultRes.signals.hasLang, false);
+  assert.equal(xDefaultRes.signals.lang, null);
+  assert.equal(xDefaultRes.status, 'UNSTRUCTURED_DIGITAL');
+});
+
+test('inspectPdfBuffer honors incremental updates, XRef streams + ObjStm, catalog fallback, and honest degradation', () => {
+  // 1. Incremental update: later trailer & redefined objects override earlier definitions
+  const baseBuf = buildTestPdf({
+    title: 'Stale Draft Title',
+    pages: ['Council Ordinance Incremental Update Text']
+  });
+  const updatedBuf = appendIncrementalUpdate(
+    baseBuf,
+    [
+      { objNum: 20, body: '<< /Type /StructTreeRoot /K [] >>' },
+      { objNum: 21, body: '<< /Marked true >>' },
+      { objNum: 22, body: '<< /Title (Adopted Ordinance 2026) >>' },
+      { objNum: 1, body: '<< /Type /Catalog /Pages 2 0 R /Lang (en-US) /StructTreeRoot 20 0 R /MarkInfo 21 0 R >>' }
+    ],
+    { Size: 23, Root: '1 0 R', Info: '22 0 R' }
+  );
+  const incRes = inspectPdfBuffer(updatedBuf, { name: 'incremental-updated.pdf' });
+  assert.equal(incRes.status, 'PASS_BASIC_SIGNALS');
+  assert.equal(incRes.signals.title, 'Adopted Ordinance 2026');
+  assert.equal(incRes.signals.lang, 'en-US');
+  assert.equal(incRes.signals.hasStructTreeRoot, true);
+  assert.equal(incRes.signals.isMarkedTrue, true);
+
+  // Incremental update removing title via /Info null must not fall back to earlier trailer /Info
+  const clearedTitleBuf = appendIncrementalUpdate(updatedBuf, [], { Size: 23, Root: '1 0 R', Info: 'null' });
+  const clearedRes = inspectPdfBuffer(clearedTitleBuf, { name: 'incremental-cleared-info.pdf' });
+  assert.equal(clearedRes.signals.hasTitle, false);
+  assert.equal(clearedRes.signals.title, null);
+  assert.equal(clearedRes.status, 'UNSTRUCTURED_DIGITAL');
+
+  // 2. PDF 1.5+ Cross-Reference Stream (/Type /XRef) + compressed Object Stream (/Type /ObjStm)
+  const xrefWithTitle = buildXrefStreamObjStmPdf({
+    title: 'Compressed Catalog Budget',
+    lang: 'en-US',
+    tagged: true,
+    marked: true,
+    bookmarkTitle: 'Uncompressed Bookmark Title'
+  });
+  const xrefTitleRes = inspectPdfBuffer(xrefWithTitle, { name: 'xref-objstm-titled.pdf' });
+  assert.equal(xrefTitleRes.status, 'PASS_BASIC_SIGNALS');
+  assert.equal(xrefTitleRes.signals.title, 'Compressed Catalog Budget');
+  assert.equal(xrefTitleRes.signals.lang, 'en-US');
+  assert.equal(xrefTitleRes.signals.hasStructTreeRoot, true);
+  assert.equal(xrefTitleRes.signals.isMarkedTrue, true);
+
+  // Same XRef+ObjStm without Info /Title must NOT pick up the uncompressed bookmark /Title
+  const xrefBookmarkOnly = buildXrefStreamObjStmPdf({
+    title: null,
+    lang: 'en-US',
+    tagged: true,
+    marked: true,
+    bookmarkTitle: 'Uncompressed Bookmark Title'
+  });
+  const xrefBmRes = inspectPdfBuffer(xrefBookmarkOnly, { name: 'xref-objstm-bookmark-only.pdf' });
+  assert.equal(xrefBmRes.status, 'UNSTRUCTURED_DIGITAL');
+  assert.equal(xrefBmRes.signals.hasTitle, false);
+  assert.equal(xrefBmRes.signals.title, null);
+
+  // Unreadable ObjStm (unsupported /LZWDecode filter) must degrade honestly without false pass
+  const unreadableObjStm = buildXrefStreamObjStmPdf({
+    title: 'Hidden Inside LZW',
+    lang: 'en-US',
+    tagged: true,
+    marked: true,
+    bookmarkTitle: 'Visible Bookmark Title',
+    objStmFilter: 'LZWDecode'
+  });
+  const unreadableRes = inspectPdfBuffer(unreadableObjStm, { name: 'unreadable-objstm.pdf' });
+  assert.equal(unreadableRes.status, 'UNSTRUCTURED_DIGITAL');
+  assert.equal(unreadableRes.signals.hasTitle, false);
+  assert.equal(unreadableRes.signals.hasLang, false);
+  assert.equal(unreadableRes.signals.hasStructTreeRoot, false);
+  assert.equal(unreadableRes.signals.isMarkedTrue, false);
+
+  // 3. Damaged PDF missing trailer falls back to /Type /Catalog without misreading bookmark /Title
+  const noTrailerBuf = buildTestPdf({
+    lang: 'en-US',
+    tagged: true,
+    marked: true,
+    bookmarks: ['Chapter 1 Bookmark'],
+    omitTrailer: true,
+    pages: ['Truncated PDF missing trailer section']
+  });
+  const noTrailerRes = inspectPdfBuffer(noTrailerBuf, { name: 'no-trailer-fallback.pdf' });
+  assert.equal(noTrailerRes.status, 'UNSTRUCTURED_DIGITAL');
+  assert.equal(noTrailerRes.signals.hasStructTreeRoot, true);
+  assert.equal(noTrailerRes.signals.isMarkedTrue, true);
+  assert.equal(noTrailerRes.signals.lang, 'en-US');
+  assert.equal(noTrailerRes.signals.hasTitle, false);
+
+  // 4. Encrypted PDF does not trust undecrypted Info/Catalog strings as valid title/lang
+  const encBuf = buildTestPdf({
+    encrypted: true,
+    title: 'Ciphertext Placeholder',
+    lang: 'en-US',
+    tagged: true,
+    marked: true,
+    pages: ['Encrypted content stream']
+  });
+  const encRes = inspectPdfBuffer(encBuf, { name: 'encrypted-honest.pdf' });
+  assert.equal(encRes.status, 'SCANNED_OR_LOCKED');
+  assert.equal(encRes.signals.encrypted, true);
+  assert.equal(encRes.signals.hasTitle, false);
+  assert.equal(encRes.signals.hasLang, false);
 });
 
 test('SSRF guard rejects loopback and private IP targets by default', async () => {
@@ -223,7 +485,7 @@ test('scanTarget discovers PDFs across robots.txt, nested sitemapindex, and HTML
 
 test('CLI end-to-end: --version, local directory audit, --format csv/md, --out, and --fail-on-issues', () => {
   const versionOut = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' }).trim();
-  assert.equal(versionOut, '1.0.0');
+  assert.equal(versionOut, '1.0.1');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ada-cli-test-'));
   try {

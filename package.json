@@ -1,6 +1,6 @@
 {
   "name": "ada-title-ii-pdf-audit-cli",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Zero-dependency CLI to discover every PDF on a municipal, county, K-12, or higher-ed website and run deterministic ADA Title II / ISO 14289-1 (PDF/UA) structural accessibility pre-checks.",
   "type": "module",
   "license": "MIT",
